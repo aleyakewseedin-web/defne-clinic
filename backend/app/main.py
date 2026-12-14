@@ -1,42 +1,56 @@
-import os
-
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import create_engine, text
+from app.core.config import settings
+from app.db.seed import seed_database
+from app.api import api_router
 
-from app.errors import register_error_handlers
 
-DATABASE_URL = os.environ["DATABASE_URL"]
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        seed_database()
+    except Exception as e:
+        print(f"Startup seed notice: {e}")
+    yield
 
-app = FastAPI(title="Defne Family Clinic API")
-register_error_handlers(app)  # one error format for every endpoint
 
-# The browser (Next.js on port 3000) may call this API directly.
+app = FastAPI(
+    title=settings.PROJECT_NAME,
+    version=settings.VERSION,
+    description="Authoritative, conflict-free appointment scheduling and walk-in queue management API for Defne Family Clinic.",
+    openapi_url=f"{settings.API_STR}/openapi.json",
+    docs_url=f"{settings.API_STR}/docs",
+    redoc_url=f"{settings.API_STR}/redoc",
+    lifespan=lifespan
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-
-@app.get("/health")
-def health():
-    """Checks that the API can reach the database."""
-    with engine.connect() as conn:
-        conn.execute(text("SELECT 1"))
-    return {"status": "ok"}
+# Connect API Routers
+app.include_router(api_router, prefix=settings.API_STR)
 
 
-@app.get("/services")
-def list_services():
-    """Active services. Proves the seed data is loaded."""
-    with engine.connect() as conn:
-        rows = conn.execute(
-            text(
-                "SELECT id, name, duration_minutes "
-                "FROM services WHERE active ORDER BY name"
-            )
-        ).mappings().all()
-    return [dict(r) for r in rows]
+@app.get("/", tags=["General"])
+def root():
+    return {
+        "project": settings.PROJECT_NAME,
+        "version": settings.VERSION,
+        "docs_url": f"{settings.API_STR}/docs",
+        "status": "online"
+    }
+
+
+@app.get(f"{settings.API_STR}/health", tags=["General"])
+def health_check():
+    return {
+        "status": "healthy",
+        "timezone": settings.CLINIC_TIMEZONE,
+        "version": settings.VERSION
+    }

@@ -11,7 +11,7 @@ from app.models.enums import BookingStatus
 client = TestClient(app)
 
 
-def test_concurrent_double_booking_race_condition():
+def test_concurrent_double_booking_race_condition(customer_h):
     """
     NFR-2 / Challenge 1: Concurrency stress test.
     Two simultaneous requests race to book the exact same slot for Nurse Anna.
@@ -42,7 +42,7 @@ def test_concurrent_double_booking_race_condition():
     def attempt_booking():
         # Each thread uses a fresh test client instance
         t_client = TestClient(app)
-        return t_client.post("/api/bookings", json=payload)
+        return t_client.post("/api/bookings", json=payload, headers=customer_h)
 
     # Fire 2 simultaneous racing requests using ThreadPoolExecutor
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:

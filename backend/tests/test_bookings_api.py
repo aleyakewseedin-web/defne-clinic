@@ -20,7 +20,7 @@ def db():
         session.close()
 
 
-def test_create_booking_success_and_reminder(db):
+def test_create_booking_success_and_reminder(db, customer_h):
     service = db.query(Service).filter(Service.name == "General Nurse Consultation").first()
     staff = db.query(Staff).filter(Staff.display_name == "Nurse Anna").first()
     customer = db.query(Customer).filter(Customer.email == "alice@example.com").first()
@@ -38,7 +38,7 @@ def test_create_booking_success_and_reminder(db):
         "start_time": start_time.isoformat()
     }
 
-    res = client.post("/api/bookings", json=payload)
+    res = client.post("/api/bookings", json=payload, headers=customer_h)
     assert res.status_code == 201
     data = res.json()
     assert data["status"] == "Confirmed"
@@ -64,7 +64,7 @@ def test_create_booking_success_and_reminder(db):
     db.commit()
 
 
-def test_back_to_back_booking_triggers_5min_break_notice(db):
+def test_back_to_back_booking_triggers_5min_break_notice(db, customer_h):
     """
     When an appointment starts right when a preceding appointment ends (0 gap),
     the patient must be notified that the doctor needs a 5-minute break.
@@ -105,7 +105,7 @@ def test_back_to_back_booking_triggers_5min_break_notice(db):
         "start_time": end_1.isoformat()
     }
 
-    res_2 = client.post("/api/bookings", json=payload_2)
+    res_2 = client.post("/api/bookings", json=payload_2, headers=customer_h)
     assert res_2.status_code == 201
     data_2 = res_2.json()
 
@@ -123,7 +123,7 @@ def test_back_to_back_booking_triggers_5min_break_notice(db):
     db.commit()
 
 
-def test_double_booking_conflict_prevention_409(db):
+def test_double_booking_conflict_prevention_409(db, customer_h):
     service = db.query(Service).filter(Service.name == "General Nurse Consultation").first()
     staff = db.query(Staff).filter(Staff.display_name == "Nurse Anna").first()
     customer = db.query(Customer).filter(Customer.email == "alice@example.com").first()
@@ -152,7 +152,7 @@ def test_double_booking_conflict_prevention_409(db):
         "start_time": datetime(2026, 12, 8, 11, 15).isoformat()
     }
 
-    res = client.post("/api/bookings", json=overlap_payload)
+    res = client.post("/api/bookings", json=overlap_payload, headers=customer_h)
     assert res.status_code == 409
     assert "already been booked" in res.json()["detail"].lower()
 
@@ -161,7 +161,7 @@ def test_double_booking_conflict_prevention_409(db):
     db.commit()
 
 
-def test_complete_booking_triggers_realtime_break_notice(db):
+def test_complete_booking_triggers_realtime_break_notice(db, staff_h):
     """
     When the doctor completes an appointment at or near the start time of the next
     appointment, the system activates the 5-minute break notice for the next patient.
@@ -205,7 +205,7 @@ def test_complete_booking_triggers_realtime_break_notice(db):
     db.commit()
 
     # Doctor completes Booking 1
-    res = client.patch(f"/api/bookings/{b1.id}/complete")
+    res = client.patch(f"/api/bookings/{b1.id}/complete", headers=staff_h)
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "Completed"
@@ -220,7 +220,7 @@ def test_complete_booking_triggers_realtime_break_notice(db):
     db.commit()
 
 
-def test_reschedule_and_cancel_booking(db):
+def test_reschedule_and_cancel_booking(db, customer_h):
     service = db.query(Service).filter(Service.name == "General Nurse Consultation").first()
     staff = db.query(Staff).filter(Staff.display_name == "Nurse Anna").first()
     customer = db.query(Customer).filter(Customer.email == "alice@example.com").first()
@@ -233,7 +233,7 @@ def test_reschedule_and_cancel_booking(db):
         "service_id": service.id,
         "start_time": start.isoformat()
     }
-    create_res = client.post("/api/bookings", json=payload)
+    create_res = client.post("/api/bookings", json=payload, headers=customer_h)
     assert create_res.status_code == 201
     booking_id = create_res.json()["id"]
 
@@ -241,14 +241,14 @@ def test_reschedule_and_cancel_booking(db):
     new_start = datetime(2026, 12, 15, 14, 0)
     resched_res = client.post(
         f"/api/bookings/{booking_id}/reschedule",
-        json={"new_start_time": new_start.isoformat()}
-    )
+        json={"new_start_time": new_start.isoformat()},
+        headers=customer_h)
     assert resched_res.status_code == 200
     resched_data = resched_res.json()
     assert "14:00" in resched_data["start_time"]
 
     # 2. Cancel booking
-    cancel_res = client.post(f"/api/bookings/{booking_id}/cancel?cancelled_by={customer.id}")
+    cancel_res = client.post(f"/api/bookings/{booking_id}/cancel", headers=customer_h)
     assert cancel_res.status_code == 200
     cancel_data = cancel_res.json()
     assert cancel_data["status"] == "Cancelled"
@@ -264,7 +264,8 @@ def test_reschedule_and_cancel_booking(db):
         "staff_id": staff.id,
         "service_id": service.id,
         "start_time": new_start.isoformat()
-    })
+    },
+        headers=customer_h)
     assert rebook_res.status_code == 201
     new_b_id = rebook_res.json()["id"]
 

@@ -19,7 +19,7 @@ def db():
         session.close()
 
 
-def test_walk_in_queue_sequential_and_transitions(db):
+def test_walk_in_queue_sequential_and_transitions(db, staff_h):
     test_day = date(2026, 12, 22)
     db.query(QueueEntry).filter(QueueEntry.day == test_day).delete()
     db.commit()
@@ -31,7 +31,8 @@ def test_walk_in_queue_sequential_and_transitions(db):
         "patient_name": "Walk-in Layla",
         "day": test_day.isoformat(),
         "registered_by": staff.id
-    })
+    },
+        headers=staff_h)
     assert r1.status_code == 201
     q1 = r1.json()
     assert q1["queue_number"] == 1
@@ -41,7 +42,8 @@ def test_walk_in_queue_sequential_and_transitions(db):
         "patient_name": "Walk-in Omar",
         "day": test_day.isoformat(),
         "registered_by": staff.id
-    })
+    },
+        headers=staff_h)
     assert r2.status_code == 201
     q2 = r2.json()
     assert q2["queue_number"] == 2
@@ -51,7 +53,8 @@ def test_walk_in_queue_sequential_and_transitions(db):
     t1 = client.patch(f"/api/queue/{q1['id']}/transition", json={
         "next_status": "InService",
         "staff_id": staff.id
-    })
+    },
+        headers=staff_h)
     assert t1.status_code == 200
     assert t1.json()["status"] == "InService"
     assert t1.json()["in_service_at"] is not None
@@ -59,22 +62,23 @@ def test_walk_in_queue_sequential_and_transitions(db):
     t2 = client.patch(f"/api/queue/{q1['id']}/transition", json={
         "next_status": "Done",
         "staff_id": staff.id
-    })
+    },
+        headers=staff_h)
     assert t2.status_code == 200
     assert t2.json()["status"] == "Done"
     assert t2.json()["completed_at"] is not None
 
     # 3. Invalid transition from terminal Done -> InService must fail
-    bad_t = client.patch(f"/api/queue/{q1['id']}/transition", json={"next_status": "InService"})
+    bad_t = client.patch(f"/api/queue/{q1['id']}/transition", json={"next_status": "InService"}, headers=staff_h)
     assert bad_t.status_code == 400
 
     # 4. Transition #2: Waiting -> Left
-    t_left = client.patch(f"/api/queue/{q2['id']}/transition", json={"next_status": "Left"})
+    t_left = client.patch(f"/api/queue/{q2['id']}/transition", json={"next_status": "Left"}, headers=staff_h)
     assert t_left.status_code == 200
     assert t_left.json()["status"] == "Left"
 
     # 5. List queue
-    q_list = client.get(f"/api/queue?date={test_day.isoformat()}")
+    q_list = client.get(f"/api/queue?date={test_day.isoformat()}", headers=staff_h)
     assert q_list.status_code == 200
     assert len(q_list.json()) == 2
 
@@ -83,7 +87,7 @@ def test_walk_in_queue_sequential_and_transitions(db):
     db.commit()
 
 
-def test_staff_day_view_and_reports(db):
+def test_staff_day_view_and_reports(db, admin_h, staff_h):
     test_day = date(2026, 12, 23)  # Wednesday
     staff = db.query(Staff).filter(Staff.display_name == "Nurse Anna").first()
     customer = db.query(Customer).filter(Customer.email == "alice@example.com").first()
@@ -123,7 +127,7 @@ def test_staff_day_view_and_reports(db):
     db.commit()
 
     # 1. Fetch Staff Day View
-    dv_res = client.get(f"/api/staff/day-view?staff_id={staff.id}&date={test_day.isoformat()}")
+    dv_res = client.get(f"/api/staff/day-view?staff_id={staff.id}&date={test_day.isoformat()}", headers=staff_h)
     assert dv_res.status_code == 200
     dv = dv_res.json()
     assert dv["staff_name"] == "Nurse Anna"
@@ -135,7 +139,7 @@ def test_staff_day_view_and_reports(db):
     assert dv["walk_in_queue"][0]["patient_name"] == "Walk-in Deniz"
 
     # 2. Fetch Admin Booking Report
-    rep_res = client.get(f"/api/reports/bookings?start_date={test_day.isoformat()}&end_date={test_day.isoformat()}")
+    rep_res = client.get(f"/api/reports/bookings?start_date={test_day.isoformat()}&end_date={test_day.isoformat()}", headers=admin_h)
     assert rep_res.status_code == 200
     rep = rep_res.json()
     assert rep["total_bookings"] >= 1
@@ -149,8 +153,8 @@ def test_staff_day_view_and_reports(db):
     db.commit()
 
 
-def test_users_directory_and_booking_noshow(db):
-    users_res = client.get("/api/users")
+def test_users_directory_and_booking_noshow(db, admin_h, staff_h, customer_h):
+    users_res = client.get("/api/users", headers=admin_h)
     assert users_res.status_code == 200
     roles = {u["role"] for u in users_res.json()}
     assert {"Administrator", "Staff", "Customer"}.issubset(roles)
@@ -165,16 +169,17 @@ def test_users_directory_and_booking_noshow(db):
         "staff_id": staff.id,
         "service_id": service.id,
         "start_time": datetime(2026, 12, 24, 15, 0).isoformat()
-    })
+    },
+        headers=customer_h)
     assert b_res.status_code == 201
     b_id = b_res.json()["id"]
 
-    ns_res = client.patch(f"/api/bookings/{b_id}/no-show?actor_id={staff.id}")
+    ns_res = client.patch(f"/api/bookings/{b_id}/no-show", headers=staff_h)
     assert ns_res.status_code == 200
     assert ns_res.json()["status"] == "NoShow"
 
     # Verify list bookings filter
-    list_res = client.get(f"/api/bookings?customer_id={customer.id}")
+    list_res = client.get(f"/api/bookings?customer_id={customer.id}", headers=customer_h)
     assert list_res.status_code == 200
     assert any(item["id"] == b_id for item in list_res.json())
 

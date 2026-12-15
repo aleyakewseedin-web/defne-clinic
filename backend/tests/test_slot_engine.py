@@ -1,6 +1,6 @@
 import time
 import pytest
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, time as clock
 from fastapi.testclient import TestClient
 from app.main import app
 from app.core.database import SessionLocal
@@ -8,6 +8,14 @@ from app.models import Service, Staff, Booking, LeaveBlock, Customer
 from app.models.enums import BookingStatus
 
 client = TestClient(app)
+
+
+def upcoming(weekday: int) -> date:
+    """A future date (at least a week away, so it is always valid) on the given weekday, 0 = Monday."""
+    day = date.today() + timedelta(days=7)
+    while day.weekday() != weekday:
+        day += timedelta(days=1)
+    return day
 
 
 @pytest.fixture
@@ -19,31 +27,30 @@ def db():
         session.close()
 
 
-def test_slot_search_on_closed_day(db):
-    # Find a Sunday (e.g. 2026-11-29 is a Sunday)
-    sunday = date(2026, 11, 29)
+def test_slot_search_on_closed_day(db, customer_h):
+    sunday = upcoming(6)
     assert sunday.weekday() == 6
 
     service = db.query(Service).filter(Service.name == "General Nurse Consultation").first()
     assert service is not None
 
-    res = client.get(f"/api/slots/search?service_id={service.id}&date={sunday.isoformat()}")
+    res = client.get(f"/api/slots/search?service_id={service.id}&date={sunday.isoformat()}", headers=customer_h)
     assert res.status_code == 200
     slots = res.json()
     # Clinic is closed on Sundays (FR-2.5) -> must return 0 slots
     assert len(slots) == 0
 
 
-def test_slot_search_on_open_weekday(db):
-    # Tuesday 2026-11-24 (weekday 1)
-    tuesday = date(2026, 11, 24)
+def test_slot_search_on_open_weekday(db, customer_h):
+    tuesday = upcoming(1)
     assert tuesday.weekday() == 1
 
     service = db.query(Service).filter(Service.name == "General Nurse Consultation").first()
+    nurse = db.query(Staff).filter(Staff.display_name == "Nurse Anna").first()
     assert service.duration_minutes == 30
 
     start_bench = time.perf_counter()
-    res = client.get(f"/api/slots/search?service_id={service.id}&date={tuesday.isoformat()}")
+    res = client.get(f"/api/slots/search?service_id={service.id}&date={tuesday.isoformat()}&staff_id={nurse.id}", headers=customer_h)
     elapsed = time.perf_counter() - start_bench
 
     assert res.status_code == 200
@@ -57,23 +64,22 @@ def test_slot_search_on_open_weekday(db):
     assert slots[-1]["formatted_time"] == "16:30 - 17:00"
 
 
-def test_slot_search_filters_leave_block(db):
-    # Tuesday 2026-12-01
-    test_date = date(2026, 12, 1)
+def test_slot_search_filters_leave_block(db, customer_h):
+    test_date = upcoming(1)
     nurse = db.query(Staff).filter(Staff.display_name == "Nurse Anna").first()
     service = db.query(Service).filter(Service.name == "General Nurse Consultation").first()
 
     # Add a Leave Block from 10:00 to 12:00 for Nurse Anna (FR-2.4)
     leave = LeaveBlock(
         staff_id=nurse.id,
-        start_time=datetime(2026, 12, 1, 10, 0),
-        end_time=datetime(2026, 12, 1, 12, 0),
+        start_time=datetime.combine(test_date, clock(10, 0)),
+        end_time=datetime.combine(test_date, clock(12, 0)),
         reason="Medical Seminar"
     )
     db.add(leave)
     db.commit()
 
-    res = client.get(f"/api/slots/search?service_id={service.id}&date={test_date.isoformat()}")
+    res = client.get(f"/api/slots/search?service_id={service.id}&date={test_date.isoformat()}&staff_id={nurse.id}", headers=customer_h)
     assert res.status_code == 200
     slots = res.json()
     formatted = [s["formatted_time"] for s in slots]
@@ -93,9 +99,8 @@ def test_slot_search_filters_leave_block(db):
     db.commit()
 
 
-def test_slot_search_filters_confirmed_booking(db):
-    # Wednesday 2026-12-02
-    test_date = date(2026, 12, 2)
+def test_slot_search_filters_confirmed_booking(db, customer_h):
+    test_date = upcoming(2)
     nurse = db.query(Staff).filter(Staff.display_name == "Nurse Anna").first()
     customer = db.query(Customer).first()
     service = db.query(Service).filter(Service.name == "General Nurse Consultation").first()
@@ -105,15 +110,15 @@ def test_slot_search_filters_confirmed_booking(db):
         customer_id=customer.id,
         staff_id=nurse.id,
         service_id=service.id,
-        start_time=datetime(2026, 12, 2, 14, 0),
-        end_time=datetime(2026, 12, 2, 14, 30),
+        start_time=datetime.combine(test_date, clock(14, 0)),
+        end_time=datetime.combine(test_date, clock(14, 30)),
         status=BookingStatus.CONFIRMED,
         created_by=customer.id
     )
     db.add(booking)
     db.commit()
 
-    res = client.get(f"/api/slots/search?service_id={service.id}&date={test_date.isoformat()}")
+    res = client.get(f"/api/slots/search?service_id={service.id}&date={test_date.isoformat()}&staff_id={nurse.id}", headers=customer_h)
     assert res.status_code == 200
     slots = res.json()
     formatted = [s["formatted_time"] for s in slots]

@@ -274,18 +274,22 @@ def test_reschedule_and_cancel_booking(db):
     db.commit()
 
 
-def test_slot_search_with_turnaround_buffer_10min():
-    # Tuesday 2026-11-24
-    test_date = date(2026, 11, 24)
+def test_slot_search_with_turnaround_buffer_10min(customer_h, db):
+    # A Tuesday at least a week ahead, for Nurse Anna only (other nurses may exist)
+    test_date = date.today() + timedelta(days=7)
+    while test_date.weekday() != 1:
+        test_date += timedelta(days=1)
+    anna = db.query(Staff).filter(Staff.display_name == "Nurse Anna").first()
+    who = f"&staff_id={anna.id}"
 
     # Standard search: 30 min step -> 16 slots
-    res_standard = client.get(f"/api/slots/search?service_id=2&date={test_date.isoformat()}&buffer_minutes=0")
+    res_standard = client.get(f"/api/slots/search?service_id=2&date={test_date.isoformat()}&buffer_minutes=0{who}", headers=customer_h)
     assert res_standard.status_code == 200
     assert len(res_standard.json()) == 16
 
     # Buffered search: 30 min duration + 10 min turnaround buffer = 40 min step
     # Working day: 09:00 - 17:00 (480 mins). 480 / 40 = 12 slots
-    res_buffered = client.get(f"/api/slots/search?service_id=2&date={test_date.isoformat()}&buffer_minutes=10")
+    res_buffered = client.get(f"/api/slots/search?service_id=2&date={test_date.isoformat()}&buffer_minutes=10{who}", headers=customer_h)
     assert res_buffered.status_code == 200
     buffered_slots = res_buffered.json()
     assert len(buffered_slots) == 12

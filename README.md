@@ -91,3 +91,11 @@ docs/             design notes and bug notes
 A request travels: React page, Zod check, API client, FastAPI route (login and role
 checked), Pydantic check, repository, SQLAlchemy, SQLite.
 
+## Where the code differs from the design document
+
+The UML design describes PostgreSQL with a database-level exclusion constraint,
+UUID ids and separate profile tables. The running code uses SQLite, integer ids and
+one users table. See `docs/design-vs-implementation.md` for the full list and the plan.
+
+## 
+Repositories live in backend/app/repositories/ (the FastAPI equivalent of lib/repositories). Routes in backend/app/api/ call them and do not import the ORM session directly.

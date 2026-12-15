@@ -5,31 +5,45 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
+from app.core.auth import any_user, staff_or_admin
 from app.core.config import settings
 from app.core.database import get_db
-from app.models import (
-    Booking, Customer, Staff, Service, Reminder,
-    OpeningHours, StaffAvailability, LeaveBlock, AuditEvent
-)
-from app.models.enums import BookingStatus
+from app.models import Booking, Reminder, User
+from app.models.enums import BookingStatus, Role
 from app.models.base import utc_now
 from app.schemas.booking import (
     BookingCreate, BookingReschedule, BookingResponse, BookingCompleteResponse
 )
-from app.services.slot_engine import intervals_overlap
+from app.repositories import (
+    AuditRepository, BookingRepository, ScheduleRepository, ServiceRepository, UserRepository,
+)
 
 router = APIRouter(prefix="/bookings", tags=["Bookings"])
 _booking_mutex = Lock()
 
 
+def _can_access(user: User, booking: Booking) -> bool:
+    """Customers see their own visits, staff their own schedule, administrators all."""
+    if user.role == Role.ADMINISTRATOR:
+        return True
+    if user.role == Role.STAFF:
+        return booking.staff_id == user.id
+    return booking.customer_id == user.id
+
+
+def _get_accessible_booking(db: Session, booking_id: int, user: User) -> Booking:
+    booking = BookingRepository(db).get(booking_id)
+    # 404 (not 403) when not permitted, so booking ids cannot be probed
+    if not booking or not _can_access(user, booking):
+        raise HTTPException(status_code=404, detail="Booking not found")
+    return booking
+
+
 def _build_booking_response(booking: Booking, db: Session) -> BookingResponse:
     # Check if there was an immediately preceding confirmed booking (back-to-back)
-    prev_booking = db.query(Booking).filter(
-        Booking.staff_id == booking.staff_id,
-        Booking.status == BookingStatus.CONFIRMED,
-        Booking.end_time == booking.start_time,
-        Booking.id != booking.id
-    ).first()
+    prev_booking = BookingRepository(db).find_ending_at(
+        booking.staff_id, booking.start_time, exclude_id=booking.id
+    )
 
     is_back_to_back = prev_booking is not None
     doctor_break_needed = is_back_to_back
@@ -68,29 +82,40 @@ def _build_booking_response(booking: Booking, db: Session) -> BookingResponse:
 
 
 @router.post("", response_model=BookingResponse, status_code=status.HTTP_201_CREATED)
-def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
+def create_booking(payload: BookingCreate, db: Session = Depends(get_db), current: User = Depends(any_user)):
     """
     Atomic slot booking (FR-3.3, FR-3.4, FR-3.5, FR-4.1).
     Validates opening hours, staff availability, leave blocks, and prevents double-booking.
     Creates an associated in-app Reminder in the same transaction.
     """
+    # 0. Authorisation: customers book for themselves; staff only on their own schedule
+    if current.role == Role.CUSTOMER and payload.customer_id != current.id:
+        raise HTTPException(status_code=403, detail="You can only book appointments for yourself")
+    if current.role == Role.STAFF and payload.staff_id != current.id:
+        raise HTTPException(status_code=403, detail="You can only book on your own schedule")
+
+    bookings = BookingRepository(db)
+    users = UserRepository(db)
+    schedule = ScheduleRepository(db)
+    audit_log = AuditRepository(db)
+
     # 1. Validate Customer
-    customer = db.query(Customer).filter(Customer.id == payload.customer_id).first()
+    customer = users.get_customer(payload.customer_id)
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found")
 
     # 2. Validate Service
-    service = db.query(Service).filter(Service.id == payload.service_id).first()
+    service = ServiceRepository(db).get(payload.service_id)
     if not service:
         raise HTTPException(status_code=404, detail="Service not found")
     if not service.active:
         raise HTTPException(status_code=400, detail="Cannot book an inactive service")
 
     # 3. Validate Staff
-    staff = db.query(Staff).filter(Staff.id == payload.staff_id).first()
+    staff = users.get_staff(payload.staff_id)
     if not staff:
         raise HTTPException(status_code=404, detail="Staff member not found")
-    if service not in staff.services:
+    if not users.staff_delivers(staff, service):
         raise HTTPException(status_code=400, detail="Staff member is not assigned to deliver this service")
 
     # 4. Calculate interval [start_time, end_time)
@@ -101,7 +126,7 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
 
     # 5. Check Clinic Opening Hours (FR-2.2, FR-2.5)
     weekday_int = visit_date.weekday()
-    clinic_hours = db.query(OpeningHours).filter(OpeningHours.weekday == weekday_int).first()
+    clinic_hours = schedule.get_opening_hours(weekday_int)
     if not clinic_hours or clinic_hours.is_day_closed:
         raise HTTPException(status_code=400, detail="Clinic is closed on this day")
 
@@ -111,10 +136,7 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Appointment outside clinic operating hours")
 
     # 6. Check Staff Availability (FR-2.3)
-    avail = db.query(StaffAvailability).filter(
-        StaffAvailability.staff_id == staff.id,
-        StaffAvailability.weekday == weekday_int
-    ).first()
+    avail = schedule.get_staff_availability(staff.id, weekday_int)
     if not avail:
         raise HTTPException(status_code=400, detail="Staff member does not work on this day")
 
@@ -126,11 +148,7 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
     # Atomic Critical Section (NFR-2 / Challenge 1)
     with _booking_mutex:
         # 7. Check Staff Leave Blocks (FR-2.4)
-        has_leave_clash = db.query(LeaveBlock).filter(
-            LeaveBlock.staff_id == staff.id,
-            LeaveBlock.start_time < end_time,
-            LeaveBlock.end_time > start_time
-        ).first()
+        has_leave_clash = schedule.find_leave_clash(staff.id, start_time, end_time)
         if has_leave_clash:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -138,12 +156,7 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
             )
 
         # 8. Check Existing Confirmed Bookings for Staff (FR-4.1 double-booking prevention)
-        has_staff_clash = db.query(Booking).filter(
-            Booking.staff_id == staff.id,
-            Booking.status == BookingStatus.CONFIRMED,
-            Booking.start_time < end_time,
-            Booking.end_time > start_time
-        ).first()
+        has_staff_clash = bookings.find_staff_clash(staff.id, start_time, end_time)
         if has_staff_clash:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -151,12 +164,7 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
             )
 
         # 9. Check Customer double-booking
-        has_customer_clash = db.query(Booking).filter(
-            Booking.customer_id == customer.id,
-            Booking.status == BookingStatus.CONFIRMED,
-            Booking.start_time < end_time,
-            Booking.end_time > start_time
-        ).first()
+        has_customer_clash = bookings.find_customer_clash(customer.id, start_time, end_time)
         if has_customer_clash:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -164,11 +172,7 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
             )
 
         # 10. Check Back-to-Back status for doctor break notice
-        prev_booking = db.query(Booking).filter(
-            Booking.staff_id == staff.id,
-            Booking.status == BookingStatus.CONFIRMED,
-            Booking.end_time == start_time
-        ).first()
+        prev_booking = bookings.find_ending_at(staff.id, start_time)
 
         is_back_to_back = prev_booking is not None
         doctor_break_needed = is_back_to_back
@@ -190,10 +194,9 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
             start_time=start_time,
             end_time=end_time,
             status=BookingStatus.CONFIRMED,
-            created_by=payload.created_by or customer.id
+            created_by=current.id
         )
-        db.add(booking)
-        db.flush()
+        bookings.add(booking)
 
         # 12. Create In-App Reminder in same transaction
         reminder_msg = (
@@ -209,23 +212,22 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
             message=reminder_msg,
             scheduled_for=start_time - timedelta(hours=2)
         )
-        db.add(reminder)
+        bookings.add_reminder(reminder)
 
         # 13. Audit Log (NFR-8)
-        audit = AuditEvent(
+        audit_log.record(
             actor_id=booking.created_by,
             action="BOOKING_CREATED",
             target_entity="Booking",
             target_id=booking.id,
             details=f"Booked {service.name} for Customer #{customer.id} with Staff #{staff.id}"
         )
-        db.add(audit)
 
         try:
-            db.commit()
-            db.refresh(booking)
+            bookings.commit()
+            bookings.refresh(booking)
         except IntegrityError:
-            db.rollback()
+            bookings.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="The selected slot has already been booked or is no longer available. Please select another time."
@@ -235,23 +237,26 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
 
 
 @router.get("/{booking_id}", response_model=BookingResponse)
-def get_booking(booking_id: int, db: Session = Depends(get_db)):
-    booking = db.query(Booking).filter(Booking.id == booking_id).first()
-    if not booking:
-        raise HTTPException(status_code=404, detail="Booking not found")
+def get_booking(booking_id: int, db: Session = Depends(get_db), current: User = Depends(any_user)):
+    booking = _get_accessible_booking(db, booking_id, current)
     return _build_booking_response(booking, db)
 
 
 @router.post("/{booking_id}/reschedule", response_model=BookingResponse)
-def reschedule_booking(booking_id: int, payload: BookingReschedule, db: Session = Depends(get_db)):
+def reschedule_booking(
+    booking_id: int,
+    payload: BookingReschedule,
+    db: Session = Depends(get_db),
+    current: User = Depends(any_user),
+):
     """
     Atomic booking rescheduling (FR-5.1 - FR-5.4).
     Old slot is freed only when target slot is successfully locked.
     Enforces FR-5.5 (past bookings cannot be modified).
     """
-    booking = db.query(Booking).filter(Booking.id == booking_id).first()
-    if not booking:
-        raise HTTPException(status_code=404, detail="Booking not found")
+    bookings = BookingRepository(db)
+    schedule = ScheduleRepository(db)
+    booking = _get_accessible_booking(db, booking_id, current)
     if booking.status != BookingStatus.CONFIRMED:
         raise HTTPException(status_code=400, detail=f"Cannot reschedule a booking in status {booking.status}")
 
@@ -266,7 +271,7 @@ def reschedule_booking(booking_id: int, payload: BookingReschedule, db: Session 
 
     # Check clinic opening hours
     weekday_int = new_date.weekday()
-    clinic_hours = db.query(OpeningHours).filter(OpeningHours.weekday == weekday_int).first()
+    clinic_hours = schedule.get_opening_hours(weekday_int)
     if not clinic_hours or clinic_hours.is_day_closed:
         raise HTTPException(status_code=400, detail="Clinic is closed on the requested reschedule date")
 
@@ -276,10 +281,7 @@ def reschedule_booking(booking_id: int, payload: BookingReschedule, db: Session 
         raise HTTPException(status_code=400, detail="New slot falls outside clinic hours")
 
     # Check staff working hours
-    avail = db.query(StaffAvailability).filter(
-        StaffAvailability.staff_id == booking.staff_id,
-        StaffAvailability.weekday == weekday_int
-    ).first()
+    avail = schedule.get_staff_availability(booking.staff_id, weekday_int)
     if not avail:
         raise HTTPException(status_code=400, detail="Staff does not work on this day")
 
@@ -289,22 +291,12 @@ def reschedule_booking(booking_id: int, payload: BookingReschedule, db: Session 
         raise HTTPException(status_code=400, detail="New slot falls outside staff working hours")
 
     # Check leave blocks
-    has_leave = db.query(LeaveBlock).filter(
-        LeaveBlock.staff_id == booking.staff_id,
-        LeaveBlock.start_time < new_end,
-        LeaveBlock.end_time > new_start
-    ).first()
+    has_leave = schedule.find_leave_clash(booking.staff_id, new_start, new_end)
     if has_leave:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Staff member is on leave during requested slot")
 
     # Check clash with other bookings (excluding itself)
-    has_clash = db.query(Booking).filter(
-        Booking.staff_id == booking.staff_id,
-        Booking.status == BookingStatus.CONFIRMED,
-        Booking.id != booking.id,
-        Booking.start_time < new_end,
-        Booking.end_time > new_start
-    ).first()
+    has_clash = bookings.find_staff_clash(booking.staff_id, new_start, new_end, exclude_id=booking.id)
     if has_clash:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Requested slot is already booked")
 
@@ -320,71 +312,66 @@ def reschedule_booking(booking_id: int, payload: BookingReschedule, db: Session 
         booking.reminder.scheduled_for = new_start - timedelta(hours=2)
 
     # Audit log
-    audit = AuditEvent(
-        actor_id=payload.requested_by or booking.customer_id,
+    AuditRepository(db).record(
+        actor_id=current.id,
         action="BOOKING_RESCHEDULED",
         target_entity="Booking",
         target_id=booking.id,
         details=f"Rescheduled to {new_start.isoformat()}"
     )
-    db.add(audit)
 
-    db.commit()
-    db.refresh(booking)
+    bookings.commit()
+    bookings.refresh(booking)
     return _build_booking_response(booking, db)
 
 
 @router.post("/{booking_id}/cancel", response_model=BookingResponse)
 def cancel_booking(
     booking_id: int,
-    cancelled_by: int = Query(..., description="ID of user performing cancellation"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current: User = Depends(any_user),
 ):
     """
     Cancel booking (FR-5.3, FR-5.4).
     Frees slot immediately, withdraws reminder, records timestamp and actor.
     Enforces FR-5.5 (past appointments cannot be cancelled).
     """
-    booking = db.query(Booking).filter(Booking.id == booking_id).first()
-    if not booking:
-        raise HTTPException(status_code=404, detail="Booking not found")
+    booking = _get_accessible_booking(db, booking_id, current)
     if booking.status == BookingStatus.CANCELLED:
         raise HTTPException(status_code=400, detail="Booking is already cancelled")
     if booking.start_time < utc_now():
         raise HTTPException(status_code=400, detail="Cannot cancel past appointments")
 
-    booking.cancel(cancelled_by_id=cancelled_by)
+    booking.cancel(cancelled_by_id=current.id)
 
     # Withdraw reminder
     if booking.reminder:
         booking.reminder.is_withdrawn = True
 
     # Audit log
-    audit = AuditEvent(
-        actor_id=cancelled_by,
+    AuditRepository(db).record(
+        actor_id=current.id,
         action="BOOKING_CANCELLED",
         target_entity="Booking",
         target_id=booking.id,
         details="Appointment safely cancelled by user"
     )
-    db.add(audit)
 
-    db.commit()
-    db.refresh(booking)
+    bookings = BookingRepository(db)
+    bookings.commit()
+    bookings.refresh(booking)
     return _build_booking_response(booking, db)
 
 
 @router.patch("/{booking_id}/complete", response_model=BookingCompleteResponse)
-def complete_booking(booking_id: int, db: Session = Depends(get_db)):
+def complete_booking(booking_id: int, db: Session = Depends(get_db), current: User = Depends(staff_or_admin)):
     """
     Staff / Doctor completes the consultation.
     Marks appointment Completed and records completed_at.
     If finished back-to-back with (or near) the next patient's appointment,
     automatically activates the 5-minute doctor preparation break notice.
     """
-    booking = db.query(Booking).filter(Booking.id == booking_id).first()
-    if not booking:
-        raise HTTPException(status_code=404, detail="Booking not found")
+    booking = _get_accessible_booking(db, booking_id, current)
     if booking.status != BookingStatus.CONFIRMED:
         raise HTTPException(status_code=400, detail=f"Cannot complete a booking with status {booking.status}")
 
@@ -392,13 +379,9 @@ def complete_booking(booking_id: int, db: Session = Depends(get_db)):
 
     # Check for next scheduled booking today for this doctor
     day_end = datetime.combine(booking.start_time.date(), time.max)
-    next_booking = db.query(Booking).filter(
-        Booking.staff_id == booking.staff_id,
-        Booking.status == BookingStatus.CONFIRMED,
-        Booking.start_time >= booking.start_time,
-        Booking.start_time <= day_end,
-        Booking.id != booking.id
-    ).order_by(Booking.start_time.asc()).first()
+    next_booking = BookingRepository(db).find_next_confirmed(
+        booking.staff_id, booking.start_time, day_end, exclude_id=booking.id
+    )
 
     next_patient_notified = False
     break_notice = None
@@ -420,16 +403,15 @@ def complete_booking(booking_id: int, db: Session = Depends(get_db)):
                 next_booking.reminder.message += f" [Live Notice: {break_notice}]"
 
     # Audit log
-    audit = AuditEvent(
-        actor_id=booking.staff_id,
+    AuditRepository(db).record(
+        actor_id=current.id,
         action="BOOKING_COMPLETED",
         target_entity="Booking",
         target_id=booking.id,
         details=f"Appointment completed at {booking.completed_at.isoformat()}"
     )
-    db.add(audit)
 
-    db.commit()
+    BookingRepository(db).commit()
 
     return BookingCompleteResponse(
         booking_id=booking.id,
@@ -448,35 +430,39 @@ def list_bookings(
     staff_id: Optional[int] = Query(default=None),
     booking_status: Optional[BookingStatus] = Query(default=None, alias="status"),
     visit_date: Optional[date] = Query(default=None, alias="date"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current: User = Depends(any_user),
 ):
-    """List bookings filtered by customer, staff, status, or date (FR-1.2, FR-3.5)."""
-    query = db.query(Booking)
-    if customer_id is not None:
-        query = query.filter(Booking.customer_id == customer_id)
-    if staff_id is not None:
-        query = query.filter(Booking.staff_id == staff_id)
-    if booking_status is not None:
-        query = query.filter(Booking.status == booking_status)
-    if visit_date is not None:
-        day_start = datetime.combine(visit_date, time.min)
-        day_end = datetime.combine(visit_date, time.max)
-        query = query.filter(Booking.start_time >= day_start, Booking.start_time <= day_end)
+    """List bookings filtered by customer, staff, status, or date (FR-1.2, FR-3.5).
 
-    bookings = query.order_by(Booking.start_time.asc()).all()
+    Customers only ever get their own visits; staff only their own schedule.
+    """
+    if current.role == Role.CUSTOMER:
+        if customer_id is not None and customer_id != current.id:
+            raise HTTPException(status_code=403, detail="You can only view your own bookings")
+        customer_id = current.id
+    elif current.role == Role.STAFF:
+        if staff_id is not None and staff_id != current.id:
+            raise HTTPException(status_code=403, detail="You can only view your own schedule")
+        staff_id = current.id
+
+    bookings = BookingRepository(db).search(
+        customer_id=customer_id,
+        staff_id=staff_id,
+        status=booking_status,
+        visit_date=visit_date,
+    )
     return [_build_booking_response(b, db) for b in bookings]
 
 
 @router.patch("/{booking_id}/no-show", response_model=BookingResponse)
 def mark_booking_no_show(
     booking_id: int,
-    actor_id: Optional[int] = Query(default=None, description="Staff/Admin user ID"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current: User = Depends(staff_or_admin),
 ):
     """Staff marks a Confirmed booking as NoShow (Diagram 3)."""
-    booking = db.query(Booking).filter(Booking.id == booking_id).first()
-    if not booking:
-        raise HTTPException(status_code=404, detail="Booking not found")
+    booking = _get_accessible_booking(db, booking_id, current)
     if booking.status != BookingStatus.CONFIRMED:
         raise HTTPException(status_code=400, detail=f"Cannot mark NoShow from status {booking.status}")
 
@@ -484,14 +470,14 @@ def mark_booking_no_show(
     if booking.reminder:
         booking.reminder.is_withdrawn = True
 
-    audit = AuditEvent(
-        actor_id=actor_id or booking.staff_id,
+    AuditRepository(db).record(
+        actor_id=current.id,
         action="BOOKING_NOSHOW",
         target_entity="Booking",
         target_id=booking.id,
         details="Patient marked as NoShow"
     )
-    db.add(audit)
-    db.commit()
-    db.refresh(booking)
+    bookings = BookingRepository(db)
+    bookings.commit()
+    bookings.refresh(booking)
     return _build_booking_response(booking, db)

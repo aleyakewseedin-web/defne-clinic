@@ -225,8 +225,13 @@ def test_reschedule_and_cancel_booking(db, customer_h):
     staff = db.query(Staff).filter(Staff.display_name == "Nurse Anna").first()
     customer = db.query(Customer).filter(Customer.email == "alice@example.com").first()
 
-    # Create initial booking far in the future
-    start = datetime(2026, 12, 15, 13, 0)
+    # A Wednesday at least 9 days ahead, so the booking is never in the past
+    day = date.today() + timedelta(days=9)
+    while day.weekday() != 2:
+        day += timedelta(days=1)
+
+    # Create initial booking in the future
+    start = datetime(day.year, day.month, day.day, 13, 0)
     payload = {
         "customer_id": customer.id,
         "staff_id": staff.id,
@@ -238,7 +243,7 @@ def test_reschedule_and_cancel_booking(db, customer_h):
     booking_id = create_res.json()["id"]
 
     # 1. Reschedule to 14:00
-    new_start = datetime(2026, 12, 15, 14, 0)
+    new_start = datetime(day.year, day.month, day.day, 14, 0)
     resched_res = client.post(
         f"/api/bookings/{booking_id}/reschedule",
         json={"new_start_time": new_start.isoformat()},

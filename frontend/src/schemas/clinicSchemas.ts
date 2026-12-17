@@ -125,3 +125,22 @@ export const OtherServiceSchema = z.object({
     .min(2, "Please type at least 2 characters.")
     .max(100, "The service name cannot exceed 100 characters."),
 });
+
+export const AccountCreateSchema = z.object({
+  role: z.enum(["Customer", "Staff"]),
+  name: z.string().trim().min(2, "Full name must be at least 2 characters.").max(150, "Full name cannot exceed 150 characters."),
+  email: z.string().trim().email("Please enter a valid email address."),
+  password: z.string().min(6, "The password must be at least 6 characters.").max(100, "The password is too long."),
+  phone: z.string().trim().max(50, "Phone number cannot exceed 50 characters.").optional().or(z.literal("")),
+  displayName: z.string().trim().max(150, "The display name cannot exceed 150 characters.").optional().or(z.literal("")),
+});
+
+export const AccountEditSchema = z.object({
+  name: z.string().trim().min(2, "Full name must be at least 2 characters.").max(150, "Full name cannot exceed 150 characters."),
+  email: z.string().trim().email("Please enter a valid email address."),
+  phone: z.string().trim().max(50, "Phone number cannot exceed 50 characters.").optional().or(z.literal("")),
+  displayName: z.string().trim().max(150, "The display name cannot exceed 150 characters.").optional().or(z.literal("")),
+  // Leave empty to keep the current password
+  password: z.string().max(100, "The password is too long.").optional().or(z.literal(""))
+    .refine((v) => !v || v.length >= 6, "The password must be at least 6 characters."),
+});

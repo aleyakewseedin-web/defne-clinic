@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { clinicApi, session } from "./api/client";
-import { AdminPortal } from "./components/AdminPortal";
-import { AsyncStateView, type AsyncStatus } from "./components/AsyncStateView";
+import { AdminShell } from "./components/admin/AdminShell";
+import type { AsyncStatus } from "./components/AsyncStateView";
 import { LoginScreen } from "./components/LoginScreen";
 import { PatientShell } from "./components/patient/PatientShell";
-import { StaffPortal } from "./components/StaffPortal";
+import { StaffShell } from "./components/staff/StaffShell";
 import { translations, type Language } from "./i18n/translations";
 import type { Role, Service, StaffPublic, User } from "./types/api";
 
@@ -126,6 +126,32 @@ export const App: React.FC = () => {
     );
   }
 
+  // Staff and administrators get the same sidebar layout, each with its own pages
+  if (sessionState === "signedIn" && user?.role === "Staff") {
+    return (
+      <StaffShell
+        user={user}
+        lang={lang}
+        onLangChange={setLang}
+        onSignOut={handleSignOut}
+        onProfileUpdated={setUser}
+      />
+    );
+  }
+
+  if (sessionState === "signedIn" && user?.role === "Administrator") {
+    return (
+      <AdminShell
+        user={user}
+        lang={lang}
+        onLangChange={setLang}
+        onSignOut={handleSignOut}
+        onProfileUpdated={setUser}
+        onServicesChanged={refreshServices}
+      />
+    );
+  }
+
   return (
     <div className="app-shell">
       <a href="#main-content" className="skip-link">
@@ -178,26 +204,6 @@ export const App: React.FC = () => {
           <LoginScreen lang={lang} notice={noticeText} onSignedIn={handleSignedIn} />
         )}
 
-        {sessionState === "signedIn" && user && (
-          <AsyncStateView
-            status={dataStatus}
-            loadingMessage={t.loadingDefault}
-            emptyMessage=""
-            errorMessage={dataError}
-            retryLabel={t.retryButton}
-            onRetry={() => void loadClinicData()}
-          >
-            {user.role === "Staff" && <StaffPortal staffUser={user} lang={lang} />}
-
-            {user.role === "Administrator" && (
-              <AdminPortal
-                staffMembers={staffMembers}
-                lang={lang}
-                onServicesChanged={refreshServices}
-              />
-            )}
-          </AsyncStateView>
-        )}
       </main>
     </div>
   );

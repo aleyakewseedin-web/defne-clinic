@@ -7,6 +7,7 @@ import type {
   OpeningHours,
   QueueEntry,
   QueueStatus,
+  Role,
   Service,
   Slot,
   StaffDayView,
@@ -76,6 +77,8 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       const body = await response.json();
       if (typeof body?.detail === "string") {
         message = body.detail;
+      } else if (Array.isArray(body?.detail) && typeof body.detail[0]?.msg === "string") {
+        message = body.detail[0].msg;
       }
     } catch {
       // Fallback to default message when response body is non-JSON
@@ -87,6 +90,8 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     throw new Error(message);
   }
 
+  // A successful DELETE answers 204 with no body
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
@@ -127,6 +132,25 @@ export const clinicApi = {
       body: JSON.stringify(payload),
     }),
 
+  // Account management (administrator only)
+  listUsers: (role?: Role) => request<User[]>(role ? `/users?role=${role}` : "/users"),
+
+  createAccount: (payload: {
+    name: string;
+    email: string;
+    password: string;
+    role: "Customer" | "Staff";
+    phone?: string;
+    display_name?: string;
+  }) => request<User>("/users", { method: "POST", body: JSON.stringify(payload) }),
+
+  updateAccount: (
+    userId: number,
+    payload: { name?: string; email?: string; phone?: string; display_name?: string; password?: string }
+  ) => request<User>(`/users/${userId}/account`, { method: "PATCH", body: JSON.stringify(payload) }),
+
+  deleteAccount: (userId: number) => request<void>(`/users/${userId}`, { method: "DELETE" }),
+
   // Services
   listServices: (activeOnly = true) =>
     request<Service[]>(`/services?active_only=${activeOnly}`),
@@ -141,6 +165,13 @@ export const clinicApi = {
     request<Service>(`/services/${serviceId}`, {
       method: "PATCH",
       body: JSON.stringify({ active }),
+    }),
+
+  /** Replace the list of staff members who deliver a service (administrator only). */
+  setServiceStaff: (serviceId: number, staffIds: number[]) =>
+    request<Service>(`/services/${serviceId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ staff_ids: staffIds }),
     }),
 
   // Schedule (Opening Hours & Leave Blocks)
